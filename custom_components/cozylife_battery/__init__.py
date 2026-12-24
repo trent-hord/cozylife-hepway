@@ -1,6 +1,7 @@
 """The CozyLife Battery integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 
@@ -19,6 +20,9 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT]
 
+MAX_RETRIES = 3
+BASE_RETRY_DELAY = 2  # seconds; doubles each attempt (2s, 4s)
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up CozyLife Battery from a config entry."""
 
@@ -26,11 +30,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     api = CozyLifeAPI(host)
 
     async def async_update_data():
-        """Fetch data from API endpoint."""
-        try:
-            return await api.update()
-        except Exception as err:
-            raise UpdateFailed(f"Error communicating with API: {err}")
+        """Fetch data from API endpoint, retrying on failure."""
+        last_err = None
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                return await api.update()
+            except Exception as err:
+                last_err = err
+                if attempt < MAX_RETRIES:
+                    delay = BASE_RETRY_DELAY * (2 ** (attempt - 1))
+                    _LOGGER.warning(
+                        "Update attempt %d/%d failed for %s: %s — retrying in %ds",
+                        attempt,
+                        MAX_RETRIES,
+                        host,
+                        err,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+        _LOGGER.error(
+            "All %d update attempts failed for %s: %s",
+            MAX_RETRIES,
+            host,
+            last_err,
+        )
+        raise UpdateFailed(f"Error communicating with API after {MAX_RETRIES} attempts: {last_err}")
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -55,6 +79,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        hass.data[DOMAIN].pop(entry.entry_id)
+        data = hass.data[DOMAIN].pop(entry.entry_id)
+        await data["api"].async_close()
 
     return unload_ok
