@@ -6,7 +6,6 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -14,7 +13,7 @@ from homeassistant.helpers.entity import DeviceInfo
 
 from .api import AC_POWER, as_number
 from .const import DOMAIN
-from .entity import async_set_confirmed
+from .entity import async_set_confirmed, require_available
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -85,8 +84,7 @@ class CozyLifeSwitch(CoordinatorEntity, SwitchEntity):
 
     async def _async_set(self, value: int) -> None:
         """Send the new state, and fail visibly if the battery doesn't confirm it."""
-        if not self.available:
-            raise HomeAssistantError(f"The battery does not report {self._attr_name} right now")
+        require_available(self)
         await async_set_confirmed(
             self.coordinator, self._api, self._attribute_id, value, self._attr_name
         )

@@ -123,6 +123,11 @@ class Coordinator:
         self.data = None
         self.last_update_success = True
         self.refreshes = 0
+        self.shown = []
+
+    def async_set_update_error(self, err):
+        self.last_update_success = False
+        self.shown.append(str(err))
 
     async def async_refresh(self):
         self.refreshes += 1
@@ -228,6 +233,101 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.coordinator.data, self.battery.values)
                     self.battery.respond = respond
 
+    async def test_an_error_says_what_is_known_and_older_readings_are_withheld(self):
+        cases = {
+            "refused": (lambda request, answer: "refuse" if request["cmd"] == 3 else [answer],
+                        "was not changed: the battery refused the request (1)"),
+            "timeout": (lambda request, answer: [] if request["cmd"] == 3 else [answer],
+                        "not known whether AC Charging Power changed: the battery did not answer in time"),
+            "garbled": (lambda request, answer: [b"oops\r\n"] if request["cmd"] == 3 else [answer],
+                        "not known whether AC Charging Power changed: the battery's answer could not be read"),
+            "read back refused": (lambda request, answer: "refuse" if request["msg"]["attr"] == [47] and request["cmd"] == 2 else [answer],
+                                  "not known whether AC Charging Power changed: the battery took the request, then"),
+            "read back differs": (lambda request, answer: [{**answer, "msg": {"data": {"47": 1200}}}]
+                                  if request["msg"]["attr"] == [47] and request["cmd"] == 2 else [answer],
+                                  "does not report the new value"),
+        }
+        for name, (respond, message) in cases.items():
+            with self.subTest(name):
+                self.battery.respond = lambda request, answer: [answer]
+                self.battery.values["47"] = 1200
+                found = await self.entities()
+                charging, during = found["AC Charging Power"], []
+                refresh = self.coordinator.async_refresh
+
+                async def watched():
+                    during.append(charging.available)
+                    await refresh()
+
+                self.coordinator.async_refresh = watched
+                self.battery.respond = respond
+                with self.assertRaises(HomeAssistantError) as raised:
+                    await charging.async_select_option("1800W")
+                self.assertIn(message, str(raised.exception))
+                # While an unknown result is being checked, no earlier reading is shown.
+                self.assertEqual(during, [name == "refused"])
+                # Afterwards it shows only what the battery reported in that full update.
+                self.assertEqual(charging.current_option, f"{self.battery.values['47']}W")
+
+    async def test_a_refusal_after_an_unanswered_try_does_not_prove_nothing_changed(self):
+        found = await self.entities()
+
+        def respond(request, answer):
+            if request["cmd"] != 3:
+                return [answer]
+            return [] if len(self.battery.sets()) == 1 else "refuse"
+
+        self.battery.respond = respond
+        with self.assertRaises(HomeAssistantError) as raised:
+            await found["AC Charging Power"].async_select_option("800W")
+        self.assertIn("not known whether", str(raised.exception))
+        # The first try did work, and the fresh reading shows it.
+        self.assertEqual(found["AC Charging Power"].current_option, "800W")
+
+    async def test_a_lost_connection_is_named_and_leaves_nothing_looking_fresh(self):
+        found = await self.entities()
+        await self.api.async_close()
+        self.battery.server.close()
+        with self.assertRaises(HomeAssistantError) as raised:
+            await found["AC Power"].async_turn_off()
+        self.assertIn("not known whether AC Power changed: the connection to the battery failed", str(raised.exception))
+        self.assertFalse(any(entity.available for entity in found.values()))
+        with self.assertRaises(HomeAssistantError) as raised:
+            await found["AC Power"].async_turn_off()
+        self.assertIn("not up to date", str(raised.exception))
+
+    async def test_an_interrupted_change_is_shown_as_unknown_until_the_next_update(self):
+        found = await self.entities()
+        slow = found["AC Slow Charging Power"]
+        self.battery.respond = lambda request, answer: [0.05, answer]
+        task = asyncio.create_task(slow.async_select_option("600W"))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(any(entity.available for entity in found.values()))
+        self.assertEqual(self.coordinator.shown, ["the change to AC Slow Charging Power was interrupted"])
+        self.battery.respond = lambda request, answer: [answer]
+        await self.coordinator.async_refresh()
+        self.assertEqual((slow.available, slow.current_option), (True, "600W"))
+
+    async def test_says_whether_a_control_is_unsupported_or_only_unavailable_now(self):
+        found = await self.entities()
+        self.battery.values["47"] = 1000
+        await self.coordinator.async_refresh()
+        with self.assertRaises(HomeAssistantError) as raised:
+            await found["AC Charging Power"].async_select_option("800W")
+        self.assertIn("may not support it", str(raised.exception))
+        for reply, said in ((lambda a: [{**a, "msg": {}}], "may not have it"), (lambda a: "refuse", "may not have it"),
+                            (lambda a: [], "can be temporary"), (lambda a: [b"{\r\n"], "can be temporary")):
+            with self.subTest(said):
+                api = api_module.CozyLifeAPI("127.0.0.1")
+                self.battery.respond = lambda request, answer: reply(answer) if request["msg"]["attr"] == [48] else [answer]
+                with self.assertLogs("cozylife_battery.api", "WARNING") as logs:
+                    await api.update()
+                self.assertIn(said, logs.output[0])
+                await api.async_close()
+
     async def test_slow_charging_is_offered_only_with_a_known_setting(self):
         for value in (None, 0, 50, 650, 1800, 300.5, True, "fast", [300], {}, "missing"):
             with self.subTest(value=value):
@@ -323,6 +423,20 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
         self.battery.values.update({"3": 1000, "4": 0, "21": 0, "30": 0})
         await self.coordinator.async_refresh()
         self.assertEqual([found[name].native_value for name in names], [100, 0, 0, 0])
+
+    async def test_garbled_readings_never_interrupt_an_update(self):
+        found = await self.entities()
+        names = ("Battery Level", "Output Watts", "Incoming Watts", "Minutes Remaining")
+        for bad in (10**400, -10**400, "1e999", 1e300, 2**31, "9" * 5000, "", " ", "\u0000", False, [], {"a": 1}):
+            with self.subTest(str(bad)[:20]):
+                self.battery.values.update({key: bad for key in ("1", "3", "4", "21", "30", "47", "48")})
+                await self.coordinator.async_refresh()
+                self.assertTrue(self.coordinator.last_update_success)
+                self.assertEqual([found[name].native_value for name in names], [None] * 4)
+                self.assertIsNone(found["AC Power"].is_on)
+                for name in ("AC Charging Power", "AC Slow Charging Power"):
+                    self.assertIsNone(found[name].current_option)
+                    self.assertFalse(found[name].available)
 
     async def test_a_confirmed_change_does_not_make_older_readings_look_fresh(self):
         found = await self.entities()

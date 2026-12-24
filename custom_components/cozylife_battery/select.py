@@ -13,7 +13,7 @@ from homeassistant.helpers.entity import DeviceInfo
 
 from .api import AC_CHARGING_POWER, AC_SLOW_CHARGING_POWER, as_number
 from .const import DOMAIN
-from .entity import async_set_confirmed
+from .entity import async_set_confirmed, require_available
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,8 +104,7 @@ class CozyLifeSelect(CoordinatorEntity, SelectEntity):
         """Change the selected option."""
         if option not in self._watts:
             raise HomeAssistantError(f"{option} is not an option for {self._attr_name}")
-        if not self.available:
-            raise HomeAssistantError(f"The battery does not report {self._attr_name} right now")
+        require_available(self)
         await async_set_confirmed(
             self.coordinator, self._api, self._attribute_id, self._watts[option], self._attr_name
         )

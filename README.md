@@ -50,7 +50,12 @@ Once configured, the following entities will be available:
 - `sensor.cozylife_battery_incoming_watts`: Shows the incoming power in Watts (charging).
 - `sensor.cozylife_battery_minutes_remaining`: Shows the estimated runtime in minutes.
 
-A control changes in Home Assistant only after the battery reports the new value. If the battery refuses, doesn't answer or doesn't confirm the change, Home Assistant shows an error. The change may still have reached the battery, so check the value it reports next. After every change, all readings are fetched again. If that fails, they become unavailable until the next update works.
+A control changes in Home Assistant only after the battery reports the new value. If that doesn't happen, Home Assistant shows an error that says which of these it was:
+
+- **Not changed:** the battery refused the change.
+- **Not known:** the battery didn't answer, or didn't report the new value. The change may still have reached it, so check the value it reports before you try again.
+
+After every change, all readings are fetched again. While the result isn't known, every reading and control is unavailable until a full update works, so you never see an older value as if it were the result. Readings that are garbled or impossible are shown as unknown.
 
 ### Charging power
 
@@ -65,7 +70,15 @@ A control changes in Home Assistant only after the battery reports the new value
 
 Before you use either control, check that the CozyLife app offers the same choices for your battery, and that your outlet and circuit can supply them. If the app shows different choices, don't use the control.
 
-Each control is available only while the battery reports one of its listed values. AC Slow Charging Power is added only if the battery reports one when the integration starts. To check for it again, for example after a firmware update, reload the integration.
+### Unavailable or not supported
+
+| What you see | What it means |
+| --- | --- |
+| Everything is unavailable | Temporary. The battery isn't answering, or a change is being checked. It comes back with the next update that works. |
+| One control is unavailable, the rest works | The battery answers, but doesn't report one of the listed values for that control. If it stays that way, your model may not support it. |
+| AC Slow Charging Power is missing | The battery didn't report one of its listed values when the integration started. The log says whether it left the setting out, refused the question or gave no usable answer. Only the last one is likely to be temporary. |
+
+To check for AC Slow Charging Power again, for example after a firmware update, reload the integration.
 
 ## Troubleshooting
 
@@ -73,7 +86,7 @@ If the device does not connect, ensure that:
 - The IP address is correct and static (recommended).
 - The device is on the same network as Home Assistant.
 
-If AC Slow Charging Power is missing, your battery didn't report it. See [Charging power](#charging-power).
+If AC Slow Charging Power is missing, your battery didn't report it. See [Unavailable or not supported](#unavailable-or-not-supported).
 
 ## Tests
 

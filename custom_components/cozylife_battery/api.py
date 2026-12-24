@@ -19,6 +19,9 @@ CMD_SET = 3
 CONFIRM_READS = 4
 CONFIRM_DELAY = 0.5
 
+# No reading is larger than a signed 32-bit number. A larger one is garbled.
+MAX_READING = 2**31 - 1
+
 AC_POWER = "1"
 BATTERY_LEVEL = "3"  # Percentage times 10
 OUTPUT_WATTS = "4"
@@ -44,15 +47,19 @@ class CozyLifeError(Exception):
     """The battery refused a request, or its answer can't be trusted."""
 
 
+class CozyLifeRefused(CozyLifeError):
+    """The battery answered that it won't do what was asked."""
+
+
 def as_number(value) -> float | None:
-    """Read a value from the battery as a number, or None if it isn't one."""
+    """Read a value from the battery as a number, or None if it can't be one."""
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     try:
         number = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
-    if not math.isfinite(number):
+    if not math.isfinite(number) or abs(number) > MAX_READING:
         return None
     return int(number) if number.is_integer() else number
 
@@ -142,9 +149,11 @@ class CozyLifeAPI:
                 raise
 
         if answer.get("error") or answer.get("res", 0) != 0:
-            raise CozyLifeError(
-                f"The battery refused the request: {answer.get('error') or answer['res']}"
-            )
+            refusal = f"the battery refused the request ({answer.get('error') or answer['res']})"
+            if attempt and cmd == CMD_SET:
+                # The first try got no answer, and it may have worked.
+                raise CozyLifeError(f"the first try got no answer, then {refusal}")
+            raise CozyLifeRefused(refusal)
         body = answer.get("msg")
         data = body.get("data") if isinstance(body, dict) else None
         return data if isinstance(data, dict) else {}
@@ -163,7 +172,7 @@ class CozyLifeAPI:
         async with self._lock:
             state = await self._query(ATTRIBUTES)
             if not state:
-                raise CozyLifeError("The battery answered without any values")
+                raise CozyLifeError("the battery answered without any values")
             for attribute in OPTIONAL_ATTRIBUTES:
                 if attribute not in self._unsupported:
                     state.update(await self._query_optional(attribute))
@@ -171,27 +180,33 @@ class CozyLifeAPI:
 
     async def _query_optional(self, attribute: str) -> dict:
         """Read an attribute that some batteries don't have."""
+        reason = "answered without this setting, so this model may not have it"
         try:
             value = await self._query((attribute,))
-        except (asyncio.TimeoutError, OSError, ValueError, CozyLifeError) as err:
+        except CozyLifeRefused as err:
             _LOGGER.debug("Could not read attribute %s: %r", attribute, err)
             value = {}
+            reason = "refused the question, so this model may not have it"
+        except (asyncio.TimeoutError, OSError, ValueError) as err:
+            _LOGGER.debug("Could not read attribute %s: %r", attribute, err)
+            value = {}
+            reason = "gave no usable answer, which can be temporary"
         if value:
             self._supported.add(attribute)
         elif attribute not in self._supported:
             # Asking again on every update would slow the others down.
             self._unsupported.add(attribute)
-            _LOGGER.info(
-                "%s does not report attribute %s. Reload the integration to check again",
-                self.host, attribute,
+            _LOGGER.warning(
+                "Not offering setting %s of %s: the battery %s. Reload the integration to check again",
+                attribute, self.host, reason,
             )
         return value
 
     async def set_state(self, attribute: str, value: int) -> None:
         """Set an attribute, and return only once the battery reports the new value.
 
-        Raises when the battery refuses, can't be reached or keeps reporting
-        something else. The setting may or may not have changed then.
+        Raises CozyLifeRefused when the battery refuses the change itself. After
+        any other error the setting may or may not have changed.
         """
         async with self._lock:
             await self._request(
@@ -200,10 +215,14 @@ class CozyLifeAPI:
             for read in range(CONFIRM_READS):
                 if read:
                     await asyncio.sleep(CONFIRM_DELAY)
-                reported = (await self._query((attribute,))).get(attribute)
+                try:
+                    reported = (await self._query((attribute,))).get(attribute)
+                except CozyLifeRefused as err:
+                    # It took the change, and refused only to read it back.
+                    raise CozyLifeError(f"the battery took the request, then {err}") from err
                 if as_number(reported) == value:
                     return
-        raise CozyLifeError(f"The battery did not confirm the change to {value}")
+        raise CozyLifeError("the battery took the request but does not report the new value")
 
     async def async_close(self):
         """Close the persistent connection (called on integration unload)."""
