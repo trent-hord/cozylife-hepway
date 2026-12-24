@@ -50,18 +50,22 @@ Once configured, the following entities will be available:
 - `sensor.cozylife_battery_incoming_watts`: Shows the incoming power in Watts (charging).
 - `sensor.cozylife_battery_minutes_remaining`: Shows the estimated runtime in minutes.
 
-A control changes in Home Assistant only after the battery reports the new value. If the battery refuses, doesn't answer or doesn't confirm the change, Home Assistant shows an error. The change may still have reached the battery, so check the value it reports next.
+A control changes in Home Assistant only after the battery reports the new value. If the battery refuses, doesn't answer or doesn't confirm the change, Home Assistant shows an error. The change may still have reached the battery, so check the value it reports next. After every change, all readings are fetched again. If that fails, they become unavailable until the next update works.
 
 ### Charging power
 
-| Setting | Attribute | Choices | Manufacturer's limit |
+| Setting | Attribute | Choices | What the manual says |
 | --- | --- | --- | --- |
 | AC Charging Power | 47 | 800W, 1200W, 1500W, 1800W | Fast charging up to 1800W |
 | AC Slow Charging Power | 48 | 100W to 600W, in steps of 100W | Slow charging up to 600W |
 
-The limits are from the user manual of the Hepway Alpha 2000 (AC charging section). The manual doesn't list the steps between them or the attribute numbers, and other models can have other limits. Check your own battery's manual before you change either setting, and don't set more than your outlet and circuit can supply.
+**What is confirmed.** The user manual of the Hepway Alpha 2000 gives the two upper limits, in its AC charging section.
 
-AC Slow Charging Power appears only if the battery reports one of the listed values when the integration starts. It becomes unavailable if the battery stops reporting one. To check for it again, for example after a firmware update, reload the integration.
+**What is not confirmed.** The manual doesn't list the steps below those limits or the attribute numbers, and it covers only the Alpha 2000. No other model has been checked. The integration can't tell which model you have.
+
+Before you use either control, check that the CozyLife app offers the same choices for your battery, and that your outlet and circuit can supply them. If the app shows different choices, don't use the control.
+
+Each control is available only while the battery reports one of its listed values. AC Slow Charging Power is added only if the battery reports one when the integration starts. To check for it again, for example after a firmware update, reload the integration.
 
 ## Troubleshooting
 

@@ -106,7 +106,9 @@ class CozyLifeSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self):
         """Return the state of the sensor."""
-        value = as_number(self.coordinator.data.get(self._attribute_id))
-        if self._attribute_id == BATTERY_LEVEL and value is not None:
-            return value / 10
+        value = as_number((self.coordinator.data or {}).get(self._attribute_id))
+        if value is None or value < 0:
+            return None
+        if self._attribute_id == BATTERY_LEVEL:
+            return value / 10 if value <= 1000 else None
         return value

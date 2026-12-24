@@ -9,11 +9,15 @@ from .api import CozyLifeError
 
 
 async def async_set_confirmed(coordinator, api, attribute_id: str, value: int, name: str) -> None:
-    """Change a setting, and show it only once the battery confirms it."""
+    """Change a setting, then show what the battery reports.
+
+    Every reading is fetched again either way. One confirmed setting says
+    nothing about the others, so it is never merged into older readings.
+    """
     try:
         await api.set_state(attribute_id, value)
     except (asyncio.TimeoutError, OSError, ValueError, CozyLifeError) as err:
-        # The change may still have reached the battery. Show what it says now.
-        await coordinator.async_request_refresh()
+        # The change may still have reached the battery.
+        await coordinator.async_refresh()
         raise HomeAssistantError(f"Could not change {name}: {err or 'no answer'}") from err
-    coordinator.async_set_updated_data({**(coordinator.data or {}), attribute_id: value})
+    await coordinator.async_refresh()

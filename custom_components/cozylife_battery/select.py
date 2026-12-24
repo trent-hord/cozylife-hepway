@@ -42,7 +42,7 @@ async def async_setup_entry(
             CHARGING_WATTS,
         ),
     ]
-    slow = CozyLifeSlowChargingSelect(
+    slow = CozyLifeSelect(
         coordinator,
         api,
         entry,
@@ -91,29 +91,21 @@ class CozyLifeSelect(CoordinatorEntity, SelectEntity):
     @property
     def current_option(self) -> str | None:
         """Return the option the battery reports, or None if it isn't a listed one."""
-        value = as_number(self.coordinator.data.get(self._attribute_id))
+        value = as_number((self.coordinator.data or {}).get(self._attribute_id))
         option = f"{value}W"
         return option if option in self._watts else None
+
+    @property
+    def available(self) -> bool:
+        """Only offer the control while the battery reports a setting it lists."""
+        return super().available and self.current_option is not None
 
     async def async_select_option(self, option: str) -> None:
         """Change the selected option."""
         if option not in self._watts:
             raise HomeAssistantError(f"{option} is not an option for {self._attr_name}")
+        if not self.available:
+            raise HomeAssistantError(f"The battery does not report {self._attr_name} right now")
         await async_set_confirmed(
             self.coordinator, self._api, self._attribute_id, self._watts[option], self._attr_name
         )
-
-
-class CozyLifeSlowChargingSelect(CozyLifeSelect):
-    """Slow charging power, which only some batteries have."""
-
-    @property
-    def available(self) -> bool:
-        """Only offer the control while the battery reports a setting it knows."""
-        return super().available and self.current_option is not None
-
-    async def async_select_option(self, option: str) -> None:
-        """Change the selected option, if the battery currently reports one."""
-        if not self.available:
-            raise HomeAssistantError(f"The battery does not report {self._attr_name} right now")
-        await super().async_select_option(option)

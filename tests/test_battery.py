@@ -113,22 +113,24 @@ class Battery:
 
 
 class Coordinator:
-    """Keeps the last good data and marks failures, as Home Assistant's does."""
+    """Keeps the last good data and marks failures, as Home Assistant's does.
+
+    It has no way to accept data that didn't come from a full update.
+    """
 
     def __init__(self, api):
         self.api = api
         self.data = None
         self.last_update_success = True
+        self.refreshes = 0
 
-    async def async_request_refresh(self):
+    async def async_refresh(self):
+        self.refreshes += 1
         try:
             self.data = await self.api.update()
             self.last_update_success = True
         except Exception:
             self.last_update_success = False
-
-    def async_set_updated_data(self, data):
-        self.data, self.last_update_success = data, True
 
 
 class BatteryTest(unittest.IsolatedAsyncioTestCase):
@@ -222,7 +224,7 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
                         await act()
                     # What is shown afterwards is what the battery says, never the wish.
                     self.battery.respond = lambda request, answer: [answer]
-                    await self.coordinator.async_request_refresh()
+                    await self.coordinator.async_refresh()
                     self.assertEqual(self.coordinator.data, self.battery.values)
                     self.battery.respond = respond
 
@@ -247,7 +249,7 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
                 found = await self.entities()
                 self.assertNotIn("AC Slow Charging Power", found)
                 await found["AC Charging Power"].async_select_option("800W")
-                await self.coordinator.async_request_refresh()
+                await self.coordinator.async_refresh()
                 self.assertEqual(found["AC Charging Power"].current_option, "800W")
                 asked = [r for r in self.battery.requests if r["msg"]["attr"] == [48]]
                 self.assertLessEqual(len(asked), 2)
@@ -257,13 +259,13 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
         found = await self.entities()
         slow = found["AC Slow Charging Power"]
         del self.battery.values["48"]
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_refresh()
         self.assertFalse(slow.available)
         with self.assertRaises(HomeAssistantError):
             await slow.async_select_option("600W")
         self.assertEqual(self.battery.sets(), [])
         self.battery.values["48"] = "200"
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_refresh()
         self.assertEqual((slow.available, slow.current_option), (True, "200W"))
 
     async def test_rejects_options_that_are_not_listed(self):
@@ -277,13 +279,76 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
     async def test_missing_and_malformed_values_are_unknown(self):
         found = await self.entities()
         self.battery.values = {"1": "x", "3": None, "4": "NaN", "21": 5, "47": [1]}
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_refresh()
         self.assertIsNone(found["AC Power"].is_on)
         self.assertIsNone(found["AC Charging Power"].current_option)
         self.assertEqual(
             [found[name].native_value for name in ("Battery Level", "Output Watts", "Incoming Watts", "Minutes Remaining")],
             [None, None, 5, None],
         )
+
+    async def test_controls_need_their_own_valid_reading(self):
+        found = await self.entities()
+        controls = {
+            "AC Power": ("1", 1, [None, 2, -1, 0.5, True, "on", [], "missing"], found["AC Power"].async_turn_off),
+            "AC Charging Power": ("47", 1200, [None, 0, 1000, 600, "x", {}, "missing"],
+                                  lambda: found["AC Charging Power"].async_select_option("800W")),
+            "AC Slow Charging Power": ("48", 300, [None, 0, 50, 800, "x", {}, "missing"],
+                                       lambda: found["AC Slow Charging Power"].async_select_option("100W")),
+        }
+        for name, (attribute, good, bad_values, act) in controls.items():
+            others = [found[other] for other in controls if other != name]
+            for bad in bad_values:
+                with self.subTest(name, reported=bad):
+                    self.battery.values[attribute] = bad
+                    if bad == "missing":
+                        del self.battery.values[attribute]
+                    await self.coordinator.async_refresh()
+                    self.assertFalse(found[name].available)
+                    with self.assertRaises(HomeAssistantError):
+                        await act()
+                    self.assertEqual(self.battery.sets(), [])
+                    self.assertTrue(all(other.available for other in others))
+                    self.assertEqual(found["Battery Level"].native_value, 87.5)
+            self.battery.values[attribute] = good
+            await self.coordinator.async_refresh()
+            self.assertTrue(found[name].available)
+
+    async def test_out_of_range_readings_are_unknown(self):
+        found = await self.entities()
+        self.battery.values.update({"3": 1001, "4": -5, "21": -1, "30": float("1e400")})
+        await self.coordinator.async_refresh()
+        names = ("Battery Level", "Output Watts", "Incoming Watts", "Minutes Remaining")
+        self.assertEqual([found[name].native_value for name in names], [None] * 4)
+        self.battery.values.update({"3": 1000, "4": 0, "21": 0, "30": 0})
+        await self.coordinator.async_refresh()
+        self.assertEqual([found[name].native_value for name in names], [100, 0, 0, 0])
+
+    async def test_a_confirmed_change_does_not_make_older_readings_look_fresh(self):
+        found = await self.entities()
+        slow, level = found["AC Slow Charging Power"], found["Battery Level"]
+        # Only full updates fail. The change itself is confirmed.
+        self.battery.respond = lambda request, answer: "refuse" if len(request["msg"]["attr"]) > 1 else [answer]
+        await slow.async_select_option("600W")
+        self.assertEqual(self.battery.values["48"], 600)
+        self.assertFalse(self.coordinator.last_update_success)
+        self.assertFalse(slow.available)
+        # Nothing can be changed until the readings are fresh again.
+        with self.assertRaises(HomeAssistantError):
+            await slow.async_select_option("100W")
+        self.battery.values["3"] = 500
+        self.battery.respond = lambda request, answer: [answer]
+        await self.coordinator.async_refresh()
+        self.assertEqual((slow.available, slow.current_option, level.native_value), (True, "600W", 50))
+
+    async def test_repeated_changes_keep_every_reading_fresh(self):
+        found = await self.entities()
+        for step, watts in enumerate((100, 200, 300, 400, 500), start=1):
+            self.battery.values["3"] = 800 - step
+            await found["AC Slow Charging Power"].async_select_option(f"{watts}W")
+            self.assertEqual(found["AC Slow Charging Power"].current_option, f"{watts}W")
+            self.assertEqual(found["Battery Level"].native_value, (800 - step) / 10)
+        self.assertEqual(self.coordinator.refreshes, 5)
 
     async def test_an_update_without_values_fails_instead_of_repeating_old_ones(self):
         await self.api.update()
