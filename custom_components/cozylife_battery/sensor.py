@@ -14,6 +14,13 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from homeassistant.helpers.entity import DeviceInfo
 
+from .api import (
+    BATTERY_LEVEL,
+    INCOMING_WATTS,
+    MINUTES_REMAINING,
+    OUTPUT_WATTS,
+    as_number,
+)
 from .const import DOMAIN
 
 async def async_setup_entry(
@@ -30,7 +37,7 @@ async def async_setup_entry(
             CozyLifeSensor(
                 coordinator,
                 entry,
-                "3",
+                BATTERY_LEVEL,
                 "Battery Level",
                 SensorDeviceClass.BATTERY,
                 PERCENTAGE,
@@ -39,7 +46,7 @@ async def async_setup_entry(
             CozyLifeSensor(
                 coordinator,
                 entry,
-                "4",
+                OUTPUT_WATTS,
                 "Output Watts",
                 SensorDeviceClass.POWER,
                 UnitOfPower.WATT,
@@ -48,7 +55,7 @@ async def async_setup_entry(
             CozyLifeSensor(
                 coordinator,
                 entry,
-                "21",
+                INCOMING_WATTS,
                 "Incoming Watts",
                 SensorDeviceClass.POWER,
                 UnitOfPower.WATT,
@@ -57,7 +64,7 @@ async def async_setup_entry(
             CozyLifeSensor(
                 coordinator,
                 entry,
-                "30",
+                MINUTES_REMAINING,
                 "Minutes Remaining",
                 SensorDeviceClass.DURATION,
                 UnitOfTime.MINUTES,
@@ -99,7 +106,7 @@ class CozyLifeSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self):
         """Return the state of the sensor."""
-        value = self.coordinator.data.get(self._attribute_id)
-        if self._attribute_id == "3" and value is not None:
-            return float(value) / 10
+        value = as_number(self.coordinator.data.get(self._attribute_id))
+        if self._attribute_id == BATTERY_LEVEL and value is not None:
+            return value / 10
         return value

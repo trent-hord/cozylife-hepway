@@ -11,7 +11,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from homeassistant.helpers.entity import DeviceInfo
 
+from .api import AC_POWER, as_number
 from .const import DOMAIN
+from .entity import async_set_confirmed
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -29,7 +31,7 @@ async def async_setup_entry(
                 coordinator,
                 api,
                 entry,
-                "1",
+                AC_POWER,
                 "AC Power",
             ),
         ]
@@ -64,15 +66,19 @@ class CozyLifeSwitch(CoordinatorEntity, SwitchEntity):
     @property
     def is_on(self) -> bool | None:
         """Return true if switch is on."""
-        val = self.coordinator.data.get(self._attribute_id)
-        return bool(val)
+        val = as_number(self.coordinator.data.get(self._attribute_id))
+        return None if val is None else val != 0
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the switch on."""
-        await self._api.set_state(self._attribute_id, 1)
-        await self.coordinator.async_request_refresh()
+        await self._async_set(1)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the switch off."""
-        await self._api.set_state(self._attribute_id, 0)
-        await self.coordinator.async_request_refresh()
+        await self._async_set(0)
+
+    async def _async_set(self, value: int) -> None:
+        """Send the new state, and fail visibly if the battery doesn't confirm it."""
+        await async_set_confirmed(
+            self.coordinator, self._api, self._attribute_id, value, self._attr_name
+        )

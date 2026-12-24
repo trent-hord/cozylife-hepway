@@ -1,0 +1,359 @@
+"""Offline tests: a stand-in for Home Assistant and a pretend battery on this computer.
+
+Run with: python3 -m unittest discover tests
+"""
+import asyncio
+import importlib
+import json
+import pathlib
+import sys
+import types
+import unittest
+
+
+class HomeAssistantError(Exception):
+    pass
+
+
+class CoordinatorEntity:
+    def __init__(self, coordinator):
+        self.coordinator = coordinator
+
+    @property
+    def available(self):
+        return self.coordinator.last_update_success
+
+
+class SelectEntity:
+    @property
+    def options(self):
+        return self._attr_options
+
+
+def install_stand_ins():
+    class Anything:
+        def __getattr__(self, name):
+            return name
+
+    modules = {
+        "homeassistant": {}, "homeassistant.components": {}, "homeassistant.helpers": {},
+        "homeassistant.components.select": {"SelectEntity": SelectEntity},
+        "homeassistant.components.switch": {"SwitchEntity": type("SwitchEntity", (), {})},
+        "homeassistant.components.sensor": {
+            "SensorEntity": type("SensorEntity", (), {}),
+            "SensorDeviceClass": Anything(), "SensorStateClass": Anything(),
+        },
+        "homeassistant.config_entries": {"ConfigEntry": object},
+        "homeassistant.const": {
+            "Platform": Anything(), "PERCENTAGE": "%", "UnitOfPower": Anything(), "UnitOfTime": Anything(),
+        },
+        "homeassistant.core": {"HomeAssistant": object},
+        "homeassistant.exceptions": {"HomeAssistantError": HomeAssistantError},
+        "homeassistant.helpers.entity": {"DeviceInfo": dict},
+        "homeassistant.helpers.entity_platform": {"AddEntitiesCallback": object},
+        "homeassistant.helpers.update_coordinator": {
+            "CoordinatorEntity": CoordinatorEntity, "DataUpdateCoordinator": object, "UpdateFailed": Exception,
+        },
+    }
+    for name, members in modules.items():
+        module = types.ModuleType(name)
+        module.__path__ = []
+        module.__dict__.update(members)
+        sys.modules[name] = module
+
+
+install_stand_ins()
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "custom_components"))
+api_module = importlib.import_module("cozylife_battery.api")
+platforms = [importlib.import_module(f"cozylife_battery.{name}") for name in ("select", "switch", "sensor")]
+api_module.CONFIRM_DELAY = 0.01
+api_module.TIMEOUT = 0.3
+
+
+class Battery:
+    """Answers like the battery. `respond` can replace the answer to a request."""
+
+    def __init__(self):
+        self.values = {"1": 1, "3": 875, "4": 120, "21": 0, "30": 90, "47": 1200, "48": 300}
+        self.requests = []
+        self.connections = 0
+        self.respond = lambda request, answer: [answer]
+
+    async def start(self):
+        self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        api_module.PORT = self.server.sockets[0].getsockname()[1]
+
+    async def _serve(self, reader, writer):
+        self.connections += 1
+        while line := await reader.readline():
+            request = json.loads(line)
+            self.requests.append(request)
+            answer = {"pv": 0, "cmd": request["cmd"], "sn": request["sn"], "res": 0}
+            before = dict(self.values)
+            if request["cmd"] == 3:
+                self.values.update(request["msg"]["data"])
+                answer["msg"] = request["msg"]
+            else:
+                wanted = [str(a) for a in request["msg"]["attr"]]
+                answer["msg"] = {"attr": request["msg"]["attr"], "data": {a: self.values[a] for a in wanted if a in self.values}}
+            replies = self.respond(request, answer)
+            if replies == "refuse":
+                self.values = before
+                replies = [{**answer, "res": 1, "msg": {}}]
+            for reply in replies:
+                if isinstance(reply, (int, float)):
+                    await asyncio.sleep(reply)
+                else:
+                    writer.write(reply if isinstance(reply, bytes) else json.dumps(reply).encode() + b"\r\n")
+            await writer.drain()
+        writer.close()
+
+    def sets(self):
+        return [r["msg"]["data"] for r in self.requests if r["cmd"] == 3]
+
+
+class Coordinator:
+    """Keeps the last good data and marks failures, as Home Assistant's does."""
+
+    def __init__(self, api):
+        self.api = api
+        self.data = None
+        self.last_update_success = True
+
+    async def async_request_refresh(self):
+        try:
+            self.data = await self.api.update()
+            self.last_update_success = True
+        except Exception:
+            self.last_update_success = False
+
+    def async_set_updated_data(self, data):
+        self.data, self.last_update_success = data, True
+
+
+class BatteryTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.battery = Battery()
+        await self.battery.start()
+        self.api = api_module.CozyLifeAPI("127.0.0.1")
+
+    async def asyncTearDown(self):
+        await self.api.async_close()
+        self.battery.server.close()
+
+    async def entities(self):
+        self.coordinator = Coordinator(self.api)
+        self.coordinator.data = await self.api.update()
+        hass = types.SimpleNamespace(data={"cozylife_battery": {"entry": {"coordinator": self.coordinator, "api": self.api}}})
+        entry = types.SimpleNamespace(entry_id="entry", title="Battery")
+        found = []
+        for platform in platforms:
+            await platform.async_setup_entry(hass, entry, found.extend)
+        return {entity._attr_name: entity for entity in found}
+
+    async def test_reads_every_entity(self):
+        found = await self.entities()
+        self.assertEqual(found["AC Charging Power"].options, ["800W", "1200W", "1500W", "1800W"])
+        self.assertEqual(found["AC Slow Charging Power"].options, ["100W", "200W", "300W", "400W", "500W", "600W"])
+        self.assertEqual(found["AC Charging Power"].current_option, "1200W")
+        self.assertEqual(found["AC Slow Charging Power"].current_option, "300W")
+        self.assertIs(found["AC Power"].is_on, True)
+        self.assertEqual(
+            [found[name].native_value for name in ("Battery Level", "Output Watts", "Incoming Watts", "Minutes Remaining")],
+            [87.5, 120, 0, 90],
+        )
+        self.assertEqual([entity._attr_unique_id for entity in found.values()],
+                         ["entry_47", "entry_48", "entry_1", "entry_3", "entry_4", "entry_21", "entry_30"])
+
+    async def test_changes_only_the_setting_it_was_asked_to(self):
+        found = await self.entities()
+        await found["AC Slow Charging Power"].async_select_option("600W")
+        await found["AC Charging Power"].async_select_option("800W")
+        await found["AC Power"].async_turn_off()
+        self.assertEqual(self.battery.sets(), [{"48": 600}, {"47": 800}, {"1": 0}])
+        self.assertEqual(found["AC Slow Charging Power"].current_option, "600W")
+        self.assertEqual(found["AC Charging Power"].current_option, "800W")
+        self.assertIs(found["AC Power"].is_on, False)
+        self.assertEqual(self.battery.connections, 1)
+
+    async def test_waits_for_a_battery_that_applies_a_setting_late(self):
+        found = await self.entities()
+        reads = []
+
+        def late(request, answer):
+            if request["cmd"] == 2:
+                reads.append(request)
+                if len(reads) < 3:
+                    answer["msg"]["data"] = {"48": 300}
+            return [answer]
+
+        self.battery.respond = late
+        await found["AC Slow Charging Power"].async_select_option("500W")
+        self.assertEqual(found["AC Slow Charging Power"].current_option, "500W")
+
+    async def test_a_change_the_battery_does_not_confirm_is_an_error(self):
+        def ignored(request, answer):
+            self.battery.values.update({"1": 1, "47": 1200, "48": 300})
+            if request["cmd"] == 2:
+                answer["msg"]["data"] = {str(a): self.battery.values[str(a)] for a in request["msg"]["attr"]}
+            return [answer]
+
+        cases = {
+            "refused": lambda request, answer: "refuse" if request["cmd"] == 3 else [answer],
+            "ignored": ignored,
+            "no answer": lambda request, answer: [] if request["cmd"] == 3 else [answer],
+            "not JSON": lambda request, answer: [b"oops\r\n"] if request["cmd"] == 3 else [answer],
+            "not an object": lambda request, answer: [b"[]\r\n"] if request["cmd"] == 3 else [answer],
+            "read back without the value": lambda request, answer:
+                [{**answer, "msg": {}}] if request["cmd"] == 2 and len(request["msg"]["attr"]) == 1 else [answer],
+        }
+        for name, respond in cases.items():
+            with self.subTest(name):
+                self.battery.respond = lambda request, answer: [answer]
+                self.battery.values.update({"1": 1, "47": 1200, "48": 300})
+                found = await self.entities()
+                self.battery.respond = respond
+                for act in (
+                    lambda: found["AC Slow Charging Power"].async_select_option("600W"),
+                    lambda: found["AC Charging Power"].async_select_option("1800W"),
+                    found["AC Power"].async_turn_off,
+                ):
+                    with self.assertRaises(HomeAssistantError):
+                        await act()
+                    # What is shown afterwards is what the battery says, never the wish.
+                    self.battery.respond = lambda request, answer: [answer]
+                    await self.coordinator.async_request_refresh()
+                    self.assertEqual(self.coordinator.data, self.battery.values)
+                    self.battery.respond = respond
+
+    async def test_slow_charging_is_offered_only_with_a_known_setting(self):
+        for value in (None, 0, 50, 650, 1800, 300.5, True, "fast", [300], {}, "missing"):
+            with self.subTest(value=value):
+                self.api = api_module.CozyLifeAPI("127.0.0.1")
+                self.battery.values["48"] = value
+                if value == "missing":
+                    del self.battery.values["48"]
+                found = await self.entities()
+                self.assertNotIn("AC Slow Charging Power", found)
+                self.assertEqual(found["AC Charging Power"].current_option, "1200W")
+                await self.api.async_close()
+
+    async def test_a_battery_that_rejects_the_optional_question_keeps_everything_else(self):
+        for name, reply in {"refused": "refuse", "silent": [], "broken": [b"{\r\n"]}.items():
+            with self.subTest(name):
+                self.api = api_module.CozyLifeAPI("127.0.0.1")
+                self.battery.requests.clear()
+                self.battery.respond = lambda request, answer: reply if request["msg"]["attr"] == [48] else [answer]
+                found = await self.entities()
+                self.assertNotIn("AC Slow Charging Power", found)
+                await found["AC Charging Power"].async_select_option("800W")
+                await self.coordinator.async_request_refresh()
+                self.assertEqual(found["AC Charging Power"].current_option, "800W")
+                asked = [r for r in self.battery.requests if r["msg"]["attr"] == [48]]
+                self.assertLessEqual(len(asked), 2)
+                await self.api.async_close()
+
+    async def test_slow_charging_becomes_unavailable_and_refuses_changes_without_a_current_value(self):
+        found = await self.entities()
+        slow = found["AC Slow Charging Power"]
+        del self.battery.values["48"]
+        await self.coordinator.async_request_refresh()
+        self.assertFalse(slow.available)
+        with self.assertRaises(HomeAssistantError):
+            await slow.async_select_option("600W")
+        self.assertEqual(self.battery.sets(), [])
+        self.battery.values["48"] = "200"
+        await self.coordinator.async_request_refresh()
+        self.assertEqual((slow.available, slow.current_option), (True, "200W"))
+
+    async def test_rejects_options_that_are_not_listed(self):
+        found = await self.entities()
+        for name in ("AC Slow Charging Power", "AC Charging Power"):
+            for option in ("700W", "600", "600w", "", "-100W"):
+                with self.assertRaises(HomeAssistantError):
+                    await found[name].async_select_option(option)
+        self.assertEqual(self.battery.sets(), [])
+
+    async def test_missing_and_malformed_values_are_unknown(self):
+        found = await self.entities()
+        self.battery.values = {"1": "x", "3": None, "4": "NaN", "21": 5, "47": [1]}
+        await self.coordinator.async_request_refresh()
+        self.assertIsNone(found["AC Power"].is_on)
+        self.assertIsNone(found["AC Charging Power"].current_option)
+        self.assertEqual(
+            [found[name].native_value for name in ("Battery Level", "Output Watts", "Incoming Watts", "Minutes Remaining")],
+            [None, None, 5, None],
+        )
+
+    async def test_an_update_without_values_fails_instead_of_repeating_old_ones(self):
+        await self.api.update()
+        for reply in ({"msg": {}}, {"msg": None}, {"msg": {"data": {}}}, {"res": 1}, {"error": "busy"}):
+            with self.subTest(reply):
+                self.battery.respond = lambda request, answer: [{**answer, **reply}]
+                with self.assertRaises(api_module.CozyLifeError):
+                    await self.api.update()
+
+    async def test_overlapping_operations_get_their_own_answers(self):
+        found = await self.entities()
+        self.battery.respond = lambda request, answer: [0.005, answer]
+        await asyncio.gather(
+            found["AC Slow Charging Power"].async_select_option("100W"),
+            self.api.update(),
+            found["AC Charging Power"].async_select_option("1500W"),
+            self.api.update(),
+            found["AC Power"].async_turn_off(),
+        )
+        self.assertEqual({k: self.battery.values[k] for k in ("1", "47", "48")}, {"1": 0, "47": 1500, "48": 100})
+        self.assertEqual(self.coordinator.data, await self.api.update())
+        self.assertEqual(self.battery.connections, 1)
+
+    async def test_skips_status_pushes_and_answers_to_other_requests(self):
+        stray = {"cmd": 10, "sn": "1", "res": 0, "msg": {"data": {"48": 600, "47": 1800}}}
+        self.battery.respond = lambda request, answer: [stray, {**answer, "sn": "2", "msg": stray["msg"]}, answer]
+        state = await self.api.update()
+        self.assertEqual((state["47"], state["48"]), (1200, 300))
+
+    async def test_accepts_answers_without_a_serial_number(self):
+        def bare(request, answer):
+            del answer["sn"]
+            return [answer]
+
+        self.battery.respond = bare
+        self.assertEqual(await self.api.update(), self.battery.values)
+
+    async def test_a_late_answer_never_reaches_a_later_request(self):
+        await self.api.update()
+        # Slower than the timeout, and with no serial number to tell answers apart.
+        def slow(request, answer):
+            del answer["sn"]
+            answer["msg"]["data"] = {a: 0 for a in answer["msg"]["data"]}
+            return [0.4, answer]
+
+        self.battery.respond = slow
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.api.update()
+        self.battery.respond = lambda request, answer: [answer]
+        self.assertEqual(await self.api.update(), self.battery.values)
+
+    async def test_a_canceled_change_does_not_mix_up_the_next_request(self):
+        await self.api.update()
+        self.battery.respond = lambda request, answer: [0.05, answer]
+        task = asyncio.create_task(self.api.set_state("48", 600))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.battery.respond = lambda request, answer: [answer]
+        self.assertEqual(await self.api.update(), self.battery.values)
+        await self.api.set_state("48", 200)
+        self.assertEqual(self.battery.values["48"], 200)
+
+    async def test_reconnects_once_when_the_connection_was_lost(self):
+        await self.api.update()
+        self.api._writer.close()
+        self.assertEqual(await self.api.update(), self.battery.values)
+        self.assertEqual(self.battery.connections, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
