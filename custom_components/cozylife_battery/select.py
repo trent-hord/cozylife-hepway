@@ -1,44 +1,67 @@
 """Select platform for CozyLife Battery."""
 from __future__ import annotations
 
-from typing import Any
+import logging
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.entity import DeviceInfo
 
+from .api import AC_CHARGING_POWER, AC_SLOW_CHARGING_POWER, as_number
 from .const import DOMAIN
+from .entity import async_set_confirmed, require_available
+
+_LOGGER = logging.getLogger(__name__)
+
+# In watts. See "Charging power" in the README for where these limits come from.
+CHARGING_WATTS = (800, 1200, 1500, 1800)
+SLOW_CHARGING_WATTS = (100, 200, 300, 400, 500, 600)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the CozyLife select."""
+    """Set up the CozyLife selects."""
     data = hass.data[DOMAIN][entry.entry_id]
     coordinator = data["coordinator"]
     api = data["api"]
 
-    async_add_entities(
-        [
-            CozyLifeSelect(
-                coordinator,
-                api,
-                entry,
-                "47",
-                "AC Charging Power",
-            ),
-        ]
+    entities = [
+        CozyLifeSelect(
+            coordinator,
+            api,
+            entry,
+            AC_CHARGING_POWER,
+            "AC Charging Power",
+            CHARGING_WATTS,
+        ),
+    ]
+    slow = CozyLifeSelect(
+        coordinator,
+        api,
+        entry,
+        AC_SLOW_CHARGING_POWER,
+        "AC Slow Charging Power",
+        SLOW_CHARGING_WATTS,
     )
+    if slow.current_option is not None:
+        entities.append(slow)
+    else:
+        _LOGGER.info(
+            "Slow charging power is not offered: the battery reports %r for it",
+            coordinator.data.get(AC_SLOW_CHARGING_POWER),
+        )
+    async_add_entities(entities)
 
 
 class CozyLifeSelect(CoordinatorEntity, SelectEntity):
     """Representation of a CozyLife Select."""
-
-    _attr_options = ["800W", "1200W", "1500W", "1800W"]
 
     def __init__(
         self,
@@ -47,12 +70,15 @@ class CozyLifeSelect(CoordinatorEntity, SelectEntity):
         entry,
         attribute_id,
         name,
+        watts,
     ):
         """Initialize the select."""
         super().__init__(coordinator)
         self._api = api
         self._attribute_id = attribute_id
+        self._watts = {f"{value}W": value for value in watts}
         self._attr_name = name
+        self._attr_options = list(self._watts)
         self._attr_unique_id = f"{entry.entry_id}_{attribute_id}"
         self._attr_has_entity_name = True
         self._attr_device_info = DeviceInfo(
@@ -64,24 +90,21 @@ class CozyLifeSelect(CoordinatorEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        """Return the current option."""
-        val = self.coordinator.data.get(self._attribute_id)
-        if val is None:
-            return None
+        """Return the option the battery reports, or None if it isn't a listed one."""
+        value = as_number((self.coordinator.data or {}).get(self._attribute_id))
+        option = f"{value}W"
+        return option if option in self._watts else None
 
-        # Ensure we handle both int and str values from API
-        try:
-            val_int = int(val)
-        except ValueError:
-            return None
-
-        option = f"{val_int}W"
-        if option in self.options:
-            return option
-        return None
+    @property
+    def available(self) -> bool:
+        """Only offer the control while the battery reports a setting it lists."""
+        return super().available and self.current_option is not None
 
     async def async_select_option(self, option: str) -> None:
         """Change the selected option."""
-        value = int(option.replace("W", ""))
-        await self._api.set_state(self._attribute_id, value)
-        await self.coordinator.async_request_refresh()
+        if option not in self._watts:
+            raise HomeAssistantError(f"{option} is not an option for {self._attr_name}")
+        require_available(self)
+        await async_set_confirmed(
+            self.coordinator, self._api, self._attribute_id, self._watts[option], self._attr_name
+        )
