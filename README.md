@@ -55,7 +55,10 @@ A control changes in Home Assistant only after the battery reports the new value
 - **Not changed:** the battery refused the change.
 - **Not known:** the battery didn't answer, or didn't report the new value. The change may still have reached it, so check the value it reports before you try again.
 
-After every change, all readings are fetched again. While the result isn't known, every reading and control is unavailable until a full update works, so you never see an older value as if it were the result. Readings that are garbled or impossible are shown as unknown.
+After every change, all readings are fetched again. Two states then have different meanings:
+
+- **Unavailable:** there is no current reading. If the result of a change isn't known, or the update after a change fails or is interrupted, every reading and control is unavailable until a full update works. An older value is not shown as if it were current. If the battery had confirmed the change, a notification says so.
+- **Unknown:** the battery answered, but that one sensor's value was missing, garbled or impossible. A control in that state is unavailable, because it needs a valid value.
 
 ### Charging power
 
@@ -74,7 +77,7 @@ Before you use either control, check that the CozyLife app offers the same choic
 
 | What you see | What it means |
 | --- | --- |
-| Everything is unavailable | Temporary. The battery isn't answering, or a change is being checked. It comes back with the next update that works. |
+| Everything is unavailable | Temporary. The battery isn't answering, or the update after a change is still due. It comes back with the next update that works. |
 | One control is unavailable, the rest works | The battery answers, but doesn't report one of the listed values for that control. If it stays that way, your model may not support it. |
 | AC Slow Charging Power is missing | The battery didn't report one of its listed values when the integration started. The log says whether it left the setting out, refused the question or gave no usable answer. Only the last one is likely to be temporary. |
 

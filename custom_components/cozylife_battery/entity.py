@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 
+from homeassistant.components import persistent_notification
 from homeassistant.exceptions import HomeAssistantError
 
 from .api import CozyLifeError, CozyLifeRefused
+from .const import DOMAIN
 
 
 def _reason(err: BaseException) -> str:
@@ -35,6 +37,33 @@ def require_available(entity) -> None:
     )
 
 
+async def _refresh_or_withhold(coordinator, doing: str) -> None:
+    """Fetch every reading again. If that is cut short, none of them is current."""
+    try:
+        await coordinator.async_refresh()
+    except BaseException:
+        coordinator.async_set_update_error(CozyLifeError(f"the update after {doing} was interrupted"))
+        raise
+
+
+def _tell_confirmed_without_readings(coordinator, attribute_id: str, name: str) -> None:
+    """Say that a change worked although nothing can be shown for it right now.
+
+    The change itself succeeded, so it is not an error that stops an automation.
+    """
+    notification_id = f"{DOMAIN}_{coordinator.config_entry.entry_id}_{attribute_id}"
+    if coordinator.last_update_success:
+        persistent_notification.async_dismiss(coordinator.hass, notification_id)
+        return
+    persistent_notification.async_create(
+        coordinator.hass,
+        f"The battery confirmed the change to {name}. Its current readings could not be "
+        "fetched after that, so they are unavailable until the next update works.",
+        title="CozyLife Battery",
+        notification_id=notification_id,
+    )
+
+
 async def async_set_confirmed(coordinator, api, attribute_id: str, value: int, name: str) -> None:
     """Change a setting, then show what the battery reports.
 
@@ -42,16 +71,17 @@ async def async_set_confirmed(coordinator, api, attribute_id: str, value: int, n
     nothing about the others, so it is never merged into older readings.
 
     When the outcome is unknown, everything is unavailable until a full update
-    works, so an earlier reading can't pass for the result of the change.
+    works, so an earlier reading can't pass for the result of the change. The
+    same holds when the update after a change is cut short.
     """
     try:
         await api.set_state(attribute_id, value)
     except CozyLifeRefused as err:
-        await coordinator.async_refresh()
+        await _refresh_or_withhold(coordinator, f"a refused change to {name}")
         raise HomeAssistantError(f"{name} was not changed: {_reason(err)}") from err
     except (asyncio.TimeoutError, OSError, ValueError, CozyLifeError) as err:
         coordinator.async_set_update_error(err)
-        await coordinator.async_refresh()
+        await _refresh_or_withhold(coordinator, f"an unconfirmed change to {name}")
         raise HomeAssistantError(
             f"It is not known whether {name} changed: {_reason(err)}. "
             "Check the value the battery reports before you try again"
@@ -62,4 +92,7 @@ async def async_set_confirmed(coordinator, api, attribute_id: str, value: int, n
             CozyLifeError(f"the change to {name} was interrupted")
         )
         raise
-    await coordinator.async_refresh()
+    try:
+        await _refresh_or_withhold(coordinator, f"a confirmed change to {name}")
+    finally:
+        _tell_confirmed_without_readings(coordinator, attribute_id, name)

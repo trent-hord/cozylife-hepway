@@ -11,6 +11,9 @@ import types
 import unittest
 
 
+notifications = {}
+
+
 class HomeAssistantError(Exception):
     pass
 
@@ -36,7 +39,10 @@ def install_stand_ins():
             return name
 
     modules = {
-        "homeassistant": {}, "homeassistant.components": {}, "homeassistant.helpers": {},
+        "homeassistant": {}, "homeassistant.components": {"persistent_notification": types.SimpleNamespace(
+            async_create=lambda hass, message, title, notification_id: notifications.update({notification_id: message}),
+            async_dismiss=lambda hass, notification_id: notifications.pop(notification_id, None),
+        )}, "homeassistant.helpers": {},
         "homeassistant.components.select": {"SelectEntity": SelectEntity},
         "homeassistant.components.switch": {"SwitchEntity": type("SwitchEntity", (), {})},
         "homeassistant.components.sensor": {
@@ -120,6 +126,8 @@ class Coordinator:
 
     def __init__(self, api):
         self.api = api
+        self.hass = None
+        self.config_entry = types.SimpleNamespace(entry_id="entry")
         self.data = None
         self.last_update_success = True
         self.refreshes = 0
@@ -140,6 +148,7 @@ class Coordinator:
 
 class BatteryTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        notifications.clear()
         self.battery = Battery()
         await self.battery.start()
         self.api = api_module.CozyLifeAPI("127.0.0.1")
@@ -447,6 +456,8 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.battery.values["48"], 600)
         self.assertFalse(self.coordinator.last_update_success)
         self.assertFalse(slow.available)
+        # The change did work, and that is not left to guess.
+        self.assertIn("confirmed the change to AC Slow Charging Power", notifications["cozylife_battery_entry_48"])
         # Nothing can be changed until the readings are fresh again.
         with self.assertRaises(HomeAssistantError):
             await slow.async_select_option("100W")
@@ -454,6 +465,42 @@ class BatteryTest(unittest.IsolatedAsyncioTestCase):
         self.battery.respond = lambda request, answer: [answer]
         await self.coordinator.async_refresh()
         self.assertEqual((slow.available, slow.current_option, level.native_value), (True, "600W", 50))
+        await slow.async_select_option("100W")
+        self.assertEqual(notifications, {})
+
+    async def test_an_interrupted_update_after_a_change_withholds_every_older_reading(self):
+        cases = {
+            "confirmed": lambda request, answer: [answer],
+            "refused": lambda request, answer: "refuse" if request["cmd"] == 3 else [answer],
+            "unconfirmed": lambda request, answer: [b"oops\r\n"] if request["cmd"] == 3 else [answer],
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                notifications.clear()
+                self.battery.respond = lambda request, answer: [answer]
+                self.battery.values["48"] = 300
+                found = await self.entities()
+                updating = asyncio.Event()
+
+                def respond(request, answer):
+                    if len(request["msg"]["attr"]) > 1:
+                        updating.set()
+                        return []
+                    return change(request, answer)
+
+                self.battery.respond = respond
+                task = asyncio.create_task(found["AC Slow Charging Power"].async_select_option("600W"))
+                await updating.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertFalse(any(entity.available for entity in found.values()))
+                self.assertEqual(list(notifications), ["cozylife_battery_entry_48"] if name == "confirmed" else [])
+                # The next full update shows only what the battery reports then.
+                self.battery.respond = lambda request, answer: [answer]
+                await self.coordinator.async_refresh()
+                self.assertTrue(all(entity.available for entity in found.values()))
+                self.assertEqual(found["AC Slow Charging Power"].current_option, f"{self.battery.values['48']}W")
 
     async def test_repeated_changes_keep_every_reading_fresh(self):
         found = await self.entities()
